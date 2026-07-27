@@ -28,6 +28,17 @@ def template_db(tmp_path):
     db.metadata_store.close()
 
 
+def required_slot(name, entity_kind, value_type, **overrides):
+    slot = {
+        "name": name,
+        "entity_kind": entity_kind,
+        "value_type": value_type,
+        "required": True,
+        "selector": {"mode": "single"},
+    }
+    return {**slot, **overrides}
+
+
 def booth_template(**overrides):
     record = {
         "external_id": "risk:booth:v1",
@@ -36,7 +47,10 @@ def booth_template(**overrides):
         "intent_key": "booth_trade_records",
         "canonical_template": "角色 {role_id} {date} 摆摊交易记录",
         "search_text": "摆摊交易记录 角色 日期 明细",
-        "required_slots": {"role_id": "uint64", "date": "date"},
+        "slots": [
+            required_slot("role_id", "role_id", "uint64"),
+            required_slot("date", "date", "date"),
+        ],
         "sql_template": (
             "SELECT role_id FROM booth_log " "WHERE role_id = :role_id AND dt = :date"
         ),
@@ -126,6 +140,35 @@ def test_template_status_removes_and_restores_search_vector(template_db):
     )
     assert restored["status"] == "active"
     assert restored["vector_id"] is not None
+
+
+def test_template_validation_rejects_invalid_slot_selector(template_db):
+    with pytest.raises(ValueError, match="positive occurrence"):
+        template_db.upsert_sql_template(
+            booth_template(
+                slots=[
+                    required_slot(
+                        "role_id",
+                        "role_id",
+                        "uint64",
+                        selector={"mode": "occurrence", "occurrence": 0},
+                    ),
+                    required_slot("date", "date", "date"),
+                ]
+            )
+        )
+
+
+def test_template_validation_requires_enum_allowlist(template_db):
+    with pytest.raises(ValueError, match="allowed_values"):
+        template_db.upsert_sql_template(
+            booth_template(
+                slots=[
+                    required_slot("role_id", "role_id", "enum"),
+                    required_slot("date", "date", "date"),
+                ]
+            )
+        )
 
 
 def test_delete_template_removes_record_and_search_vector(template_db):

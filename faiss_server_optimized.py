@@ -79,6 +79,7 @@ SQL_TEMPLATE_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 SQL_TEMPLATE_SLOT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SQL_TEMPLATE_STATUSES = {"pending_review", "active", "disabled", "stale"}
 SQL_TEMPLATE_SLOT_TYPES = {"string", "uint64", "date", "enum", "integer"}
+SQL_TEMPLATE_SLOT_SELECTOR_MODES = {"single", "occurrence", "anchored"}
 
 
 class IndexMetadataConsistencyError(RuntimeError):
@@ -1136,7 +1137,7 @@ class FaissVectorDB:
             "intent_key",
             "canonical_template",
             "search_text",
-            "required_slots",
+            "slots",
             "sql_template",
             "schema_fingerprint",
             "template_version",
@@ -1174,20 +1175,95 @@ class FaissVectorDB:
         normalized["status"] = status
         normalized["source"] = str(normalized.get("source", "manual")).strip()
 
-        required_slots = normalized["required_slots"]
-        if not isinstance(required_slots, dict) or not required_slots:
-            raise ValueError("required_slots must be a non-empty object")
-        for slot_name, slot_type in required_slots.items():
-            if not SQL_TEMPLATE_SLOT_NAME_PATTERN.fullmatch(str(slot_name)):
-                raise ValueError(f"Invalid SQL template slot name: {slot_name}")
-            if str(slot_type) not in SQL_TEMPLATE_SLOT_TYPES:
+        slots = normalized["slots"]
+        if not isinstance(slots, list) or not slots:
+            raise ValueError("slots must be a non-empty array")
+
+        normalized_slots = []
+        slot_names = set()
+        for raw_slot in slots:
+            if not isinstance(raw_slot, dict):
+                raise ValueError("each SQL template slot must be an object")
+
+            slot = dict(raw_slot)
+            name = str(slot.get("name", "")).strip()
+            entity_kind = str(slot.get("entity_kind", "")).strip()
+            value_type = str(slot.get("value_type", "")).strip()
+            if (
+                not SQL_TEMPLATE_SLOT_NAME_PATTERN.fullmatch(name)
+                or name in slot_names
+            ):
                 raise ValueError(
-                    f"Unsupported SQL template slot type: {slot_type}"
+                    f"Invalid or duplicate SQL template slot name: {name}"
                 )
-        normalized["required_slots"] = {
-            str(name): str(slot_type)
-            for name, slot_type in required_slots.items()
-        }
+            if not SQL_TEMPLATE_SLOT_NAME_PATTERN.fullmatch(entity_kind):
+                raise ValueError(f"Invalid SQL template entity kind: {entity_kind}")
+            if value_type not in SQL_TEMPLATE_SLOT_TYPES:
+                raise ValueError(f"Unsupported SQL template slot type: {value_type}")
+            if slot.get("required") is not True:
+                raise ValueError(f"SQL template slot must be required: {name}")
+
+            selector = slot.get("selector")
+            if not isinstance(selector, dict):
+                raise ValueError(
+                    f"SQL template slot selector must be an object: {name}"
+                )
+            mode = str(selector.get("mode", "")).strip()
+            occurrence = int(selector.get("occurrence", 0) or 0)
+            anchors = selector.get("anchors", [])
+            if not isinstance(anchors, list) or any(
+                not isinstance(anchor, str) or not anchor.strip()
+                for anchor in anchors
+            ):
+                raise ValueError(f"Invalid SQL template slot anchors: {name}")
+            anchors = list(dict.fromkeys(anchor.strip() for anchor in anchors))
+            if mode not in SQL_TEMPLATE_SLOT_SELECTOR_MODES:
+                raise ValueError(f"Unsupported SQL template slot selector: {mode}")
+            if mode == "single" and (occurrence != 0 or anchors):
+                raise ValueError(
+                    f"single selector cannot declare occurrence or anchors: {name}"
+                )
+            if mode == "occurrence" and (occurrence <= 0 or anchors):
+                raise ValueError(
+                    f"occurrence selector requires a positive occurrence only: {name}"
+                )
+            if mode == "anchored" and (occurrence != 0 or not anchors):
+                raise ValueError(
+                    f"anchored selector requires anchors only: {name}"
+                )
+
+            allowed_values = slot.get("allowed_values", [])
+            if not isinstance(allowed_values, list) or any(
+                not isinstance(value, str) or not value.strip()
+                for value in allowed_values
+            ):
+                raise ValueError(f"Invalid SQL template allowed_values: {name}")
+            allowed_values = list(
+                dict.fromkeys(value.strip() for value in allowed_values)
+            )
+            if value_type == "enum" and not allowed_values:
+                raise ValueError(f"enum slot requires allowed_values: {name}")
+            if value_type != "enum" and allowed_values:
+                raise ValueError(
+                    f"non-enum slot cannot declare allowed_values: {name}"
+                )
+
+            normalized_slot = {
+                "name": name,
+                "entity_kind": entity_kind,
+                "value_type": value_type,
+                "required": True,
+                "selector": {"mode": mode},
+            }
+            if occurrence:
+                normalized_slot["selector"]["occurrence"] = occurrence
+            if anchors:
+                normalized_slot["selector"]["anchors"] = anchors
+            if allowed_values:
+                normalized_slot["allowed_values"] = allowed_values
+            normalized_slots.append(normalized_slot)
+            slot_names.add(name)
+        normalized["slots"] = normalized_slots
 
         sql = normalized["sql_template"]
         if not sql.upper().startswith(("SELECT", "WITH")):
@@ -1195,10 +1271,10 @@ class FaissVectorDB:
         if ";" in sql.rstrip(";"):
             raise ValueError("sql_template must contain a single statement")
         placeholders = set(SQL_TEMPLATE_SLOT_PATTERN.findall(sql))
-        declared_slots = set(normalized["required_slots"])
+        declared_slots = {slot["name"] for slot in normalized["slots"]}
         if placeholders != declared_slots:
             raise ValueError(
-                "sql_template placeholders must exactly match required_slots"
+                "sql_template placeholders must exactly match slots"
             )
         return normalized
 
