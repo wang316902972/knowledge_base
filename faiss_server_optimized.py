@@ -80,6 +80,13 @@ SQL_TEMPLATE_SLOT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SQL_TEMPLATE_STATUSES = {"pending_review", "active", "disabled", "stale"}
 SQL_TEMPLATE_SLOT_TYPES = {"string", "uint64", "date", "enum", "integer"}
 SQL_TEMPLATE_SLOT_SELECTOR_MODES = {"single", "occurrence", "anchored"}
+KNOWLEDGE_RECORD_BLOCK_PATTERN = re.compile(
+    r"^\[(?P<record_type>[A-Z][A-Z0-9_]*_RECORD)\][ \t]*\r?\n"
+    r"(?P<body>.*?)"
+    r"^\[/(?P=record_type)\][ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+KNOWLEDGE_RECORD_FIELD_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 class IndexMetadataConsistencyError(RuntimeError):
@@ -370,6 +377,97 @@ class FaissVectorDB:
         if self.metadata_store:
             return self.metadata_store.get_text(vector_id)
         return self.id_to_chunk.get(str(vector_id))
+
+    @staticmethod
+    def _parse_knowledge_record_fields(body: str) -> Optional[Dict[str, str]]:
+        """Parse scalar fields from a knowledge record envelope."""
+        fields: Dict[str, str] = {}
+        for line in body.splitlines():
+            raw_key, separator, raw_value = line.partition(":")
+            key = raw_key.strip()
+            if not separator or not KNOWLEDGE_RECORD_FIELD_PATTERN.fullmatch(key):
+                continue
+            if key in fields:
+                return None
+            fields[key] = raw_value.strip()
+        return fields
+
+    def get_by_record_key(self, record_key: str) -> Dict[str, Any]:
+        """Return complete active record envelopes matching one exact key."""
+        normalized_key = str(record_key).strip()
+        if not normalized_key:
+            raise ValueError("record_key parameter is required")
+        if len(normalized_key) > 512 or any(
+            character in normalized_key for character in "\r\n\0"
+        ):
+            raise ValueError("record_key must be a single line of at most 512 characters")
+
+        with self.lock:
+            if self.metadata_store:
+                candidates = self.metadata_store.find_active_chunks_containing(
+                    normalized_key
+                )
+            else:
+                candidates = [
+                    {
+                        "vector_id": vector_id,
+                        "text": text,
+                        "source_document": None,
+                    }
+                    for vector_id, text in self.id_to_chunk.items()
+                    if normalized_key in text
+                ]
+
+            records_by_hash: Dict[str, Dict[str, Any]] = {}
+            for candidate in candidates:
+                for match in KNOWLEDGE_RECORD_BLOCK_PATTERN.finditer(
+                    candidate["text"]
+                ):
+                    fields = self._parse_knowledge_record_fields(match.group("body"))
+                    if fields is None or fields.get("record_key") != normalized_key:
+                        continue
+
+                    content = match.group(0).strip()
+                    record_sha256 = hashlib.sha256(
+                        content.encode("utf-8")
+                    ).hexdigest()
+                    existing = records_by_hash.get(record_sha256)
+                    if existing is not None:
+                        existing["vector_ids"].append(candidate["vector_id"])
+                        source_document = candidate.get("source_document")
+                        if (
+                            source_document
+                            and source_document not in existing["source_documents"]
+                        ):
+                            existing["source_documents"].append(source_document)
+                        continue
+
+                    source_document = candidate.get("source_document")
+                    records_by_hash[record_sha256] = {
+                        "record_key": normalized_key,
+                        "record_type": match.group("record_type"),
+                        "fields": fields,
+                        "content": content,
+                        "record_sha256": record_sha256,
+                        "vector_ids": [candidate["vector_id"]],
+                        "source_documents": (
+                            [source_document] if source_document else []
+                        ),
+                    }
+
+            records = list(records_by_hash.values())
+            for record in records:
+                record["occurrence_count"] = len(record["vector_ids"])
+
+            response = {
+                "record_key": normalized_key,
+                "records": records,
+                "total_found": len(records),
+                "candidate_chunks": len(candidates),
+            }
+            if len(records) == 1:
+                response["record"] = records[0]
+            return response
 
     def _is_searchable_text(self, text: Optional[str]) -> bool:
         allow_sensitive_path = self.businesstype == "account_config"
@@ -2251,6 +2349,32 @@ def get_mcp_tools() -> List[MCPTool]:
             }
         ),
         MCPTool(
+            name="get_by_record_key",
+            description=(
+                "按 record_key 精确读取完整知识记录 envelope，不使用语义相似度。"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "businesstype": {
+                        "type": "string",
+                        "description": "业务类型标识符（可选，默认使用环境变量配置）",
+                    },
+                    "record_key": {
+                        "type": "string",
+                        "description": "知识记录 envelope 中的完整 record_key",
+                        "minLength": 1,
+                        "maxLength": 512,
+                    },
+                    "access_key": {
+                        "type": "string",
+                        "description": "敏感知识库访问密钥（查询 account_config 时必填）",
+                    },
+                },
+                "required": ["record_key"],
+            },
+        ),
+        MCPTool(
             name="add",
             description="将文档添加到向量数据库。文档会自动分块并生成向量索引。",
             inputSchema={
@@ -2596,6 +2720,33 @@ async def execute_mcp_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, An
                 "content": [{
                     "type": "text",
                     "text": json.dumps(response, ensure_ascii=False, indent=2)
+                }]
+            }
+
+        elif name == "get_by_record_key":
+            record_key = str(arguments.get("record_key", "")).strip()
+            if not record_key:
+                raise ValueError("record_key parameter is required")
+
+            access_error = _validate_sensitive_access(
+                businesstype,
+                arguments.get("access_key"),
+            )
+            if access_error is not None:
+                response = {
+                    "record_key": record_key,
+                    "records": [],
+                    "total_found": 0,
+                    "access_granted": False,
+                    "message": access_error["message"],
+                }
+            else:
+                response = vector_db.get_by_record_key(record_key)
+
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps(response, ensure_ascii=False, indent=2),
                 }]
             }
 

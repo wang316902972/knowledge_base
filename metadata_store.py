@@ -328,6 +328,29 @@ class SQLiteMetadataStore:
             for row in rows
         ]
 
+    def find_active_chunks_containing(self, needle: str) -> List[Dict[str, Any]]:
+        """Return active chunks containing an exact text fragment."""
+        if not needle:
+            return []
+
+        rows = self.conn.execute(
+            """
+            SELECT vector_id, text, source_document
+            FROM chunks
+            WHERE active = 1 AND instr(text, ?) > 0
+            ORDER BY vector_id
+            """,
+            (needle,),
+        ).fetchall()
+        return [
+            {
+                "vector_id": int(row["vector_id"]),
+                "text": str(row["text"]),
+                "source_document": row["source_document"],
+            }
+            for row in rows
+        ]
+
     def get_active_text_map(self) -> Dict[str, str]:
         return {
             str(chunk["vector_id"]): chunk["text"]
