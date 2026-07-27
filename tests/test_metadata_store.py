@@ -5,6 +5,16 @@ from pathlib import Path
 from metadata_store import SQLiteMetadataStore
 
 
+def required_slot(name: str, entity_kind: str, value_type: str) -> dict:
+    return {
+        "name": name,
+        "entity_kind": entity_kind,
+        "value_type": value_type,
+        "required": True,
+        "selector": {"mode": "single"},
+    }
+
+
 class SQLiteMetadataStoreTests(unittest.TestCase):
     def test_add_chunks_allocates_stable_vector_ids(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -54,7 +64,10 @@ class SQLiteMetadataStoreTests(unittest.TestCase):
                 "intent_key": "booth_trade_records",
                 "canonical_template": "角色 {role_id} {date} 摆摊交易记录",
                 "search_text": "摆摊交易记录 角色 日期",
-                "required_slots": {"role_id": "uint64", "date": "date"},
+                "slots": [
+                    required_slot("role_id", "role_id", "uint64"),
+                    required_slot("date", "date", "date"),
+                ],
                 "sql_template": (
                     "SELECT role_id FROM booth_log "
                     "WHERE role_id = :role_id AND dt = :date"
@@ -67,7 +80,7 @@ class SQLiteMetadataStoreTests(unittest.TestCase):
 
             inserted = store.upsert_sql_template(record, vector_id=7)
             self.assertEqual(inserted["vector_id"], 7)
-            self.assertEqual(inserted["required_slots"]["date"], "date")
+            self.assertEqual(inserted["slots"][1]["value_type"], "date")
 
             updated_record = {
                 **record,
@@ -105,7 +118,10 @@ class SQLiteMetadataStoreTests(unittest.TestCase):
                 "intent_key": "booth_trade_records",
                 "canonical_template": "角色 {role_id} {date} 摆摊交易记录",
                 "search_text": "摆摊交易记录 角色 日期",
-                "required_slots": {"role_id": "uint64", "date": "date"},
+                "slots": [
+                    required_slot("role_id", "role_id", "uint64"),
+                    required_slot("date", "date", "date"),
+                ],
                 "sql_template": "SELECT 1 WHERE role_id = :role_id",
                 "schema_fingerprint": "schema-v1",
                 "template_version": 1,
@@ -146,7 +162,7 @@ class SQLiteMetadataStoreTests(unittest.TestCase):
                 "intent_key": "booth_trade_records",
                 "canonical_template": "角色 {role_id} 摆摊交易记录",
                 "search_text": "摆摊交易记录",
-                "required_slots": {"role_id": "uint64"},
+                "slots": [required_slot("role_id", "role_id", "uint64")],
                 "sql_template": "SELECT 1 WHERE role_id = :role_id",
                 "schema_fingerprint": "schema-v1",
                 "template_version": 1,
@@ -169,7 +185,7 @@ class SQLiteMetadataStoreTests(unittest.TestCase):
                 "intent_key": "trade_records",
                 "canonical_template": "角色 {role_id} 交易记录",
                 "search_text": "角色交易记录",
-                "required_slots": {"role_id": "uint64"},
+                "slots": [required_slot("role_id", "role_id", "uint64")],
                 "sql_template": "SELECT 1 WHERE role_id = :role_id",
                 "schema_fingerprint": "schema-v1",
                 "template_version": 1,
