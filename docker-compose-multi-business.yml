@@ -3,7 +3,9 @@ services:
   # 默认业务实例
   faiss-default:
     container_name: knowledge_base
-    build: .
+    build:
+      context: .
+      network: host
     expose:
       - "8001"
     volumes:
