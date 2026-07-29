@@ -72,6 +72,13 @@ class TestConfigValidation:
         with pytest.raises(ConfigValidationError):
             config.validate()
 
+    def test_config_validate_gpu_id(self):
+        config = Config()
+        config.GPU_ID = -1
+
+        with pytest.raises(ConfigValidationError):
+            config.validate()
+
 
 class TestConfigPaths:
     """测试配置路径生成"""

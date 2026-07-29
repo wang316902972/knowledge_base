@@ -229,9 +229,9 @@ class SearchQualityOptimizer:
 class AdvancedSearchIndex:
     """高级搜索索引类"""
 
-    def __init__(self, config):
+    def __init__(self, config, embedding_model=None):
         self.config = config
-        self.embedding_model = SentenceTransformer(config.MODEL_NAME)
+        self.embedding_model = embedding_model or SentenceTransformer(config.MODEL_NAME)
         self.semantic_chunker = SemanticChunker(
             self.embedding_model,
             min_chunk_size=config.MIN_CHUNK_SIZE,

@@ -88,9 +88,172 @@ KNOWLEDGE_RECORD_BLOCK_PATTERN = re.compile(
 )
 KNOWLEDGE_RECORD_FIELD_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
+MODEL_CACHE_ROOT = Path("/root/.cache/huggingface/hub")
+
 
 class IndexMetadataConsistencyError(RuntimeError):
     """Raised when active SQLite chunks are absent from the FAISS index."""
+
+
+class SharedEmbeddingModel:
+    """Process-local SentenceTransformer with explicit device and CPU fallback."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self._encode_lock = threading.RLock()
+        self._model = None
+        self.model_load_count = 0
+        self.requested_device = self._requested_device(config)
+        self.actual_device: Optional[str] = None
+        self.fallback = False
+        self.fallback_reason: Optional[str] = None
+        self._load()
+
+    @staticmethod
+    def _requested_device(config: Config) -> str:
+        use_gpu = getattr(config, "USE_GPU", False)
+        gpu_id = int(getattr(config, "GPU_ID", 0))
+        return f"cuda:{gpu_id}" if use_gpu else "cpu"
+
+    @staticmethod
+    def _format_reason(exc: Exception) -> str:
+        """Map internal errors to public, credential-safe fallback reasons."""
+        detail = str(exc).lower()
+        if "out of range" in detail or "invalid device ordinal" in detail:
+            return "configured CUDA device is not visible"
+        if "out of memory" in detail:
+            return "CUDA out of memory"
+        if "driver" in detail or "kernel" in detail or "cuda" in detail:
+            return "CUDA runtime or driver is unavailable"
+        return "GPU embedding model initialization failed"
+
+    @staticmethod
+    def _get_huggingface_token() -> Optional[str]:
+        token_path = Path.home() / ".huggingface" / "token"
+        try:
+            return token_path.read_text(encoding="utf-8").strip() or None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            logger.warning("读取 Hugging Face token 失败: %s", exc)
+            return None
+
+    def _local_model_path(self) -> Optional[str]:
+        model_name = self.config.MODEL_NAME
+        repository = model_name if "/" in model_name else f"sentence-transformers/{model_name}"
+        snapshots_dir = MODEL_CACHE_ROOT / f"models--{repository.replace('/', '--')}" / "snapshots"
+        if not snapshots_dir.is_dir():
+            return None
+
+        snapshots = sorted(
+            (path for path in snapshots_dir.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        return str(snapshots[0]) if snapshots else None
+
+    @staticmethod
+    def _validate_cuda_device(device: str) -> None:
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("torch.cuda.is_available() returned false")
+
+        gpu_id = int(device.split(":", 1)[1])
+        device_count = torch.cuda.device_count()
+        if gpu_id >= device_count:
+            raise RuntimeError(
+                f"GPU_ID {gpu_id} is out of range for {device_count} visible CUDA device(s)"
+            )
+
+    def _load_on_device(self, device: str):
+        local_model_path = self._local_model_path()
+        if local_model_path:
+            try:
+                logger.info("从本地缓存加载嵌入模型，device=%s", device)
+                return SentenceTransformer(local_model_path, device=device)
+            except Exception as exc:
+                logger.warning(
+                    "本地模型加载失败 (%s)，尝试按模型名称加载",
+                    type(exc).__name__,
+                )
+
+        kwargs: Dict[str, Any] = {"device": device}
+        token = self._get_huggingface_token()
+        if token:
+            kwargs["token"] = token
+            logger.info("使用 Hugging Face token 进行模型认证")
+        return SentenceTransformer(self.config.MODEL_NAME, **kwargs)
+
+    def _set_loaded_model(self, model, intended_device: str) -> None:
+        self._model = model
+        self.model_load_count += 1
+        model_device = getattr(model, "device", intended_device)
+        self.actual_device = str(model_device)
+
+        get_dimension = getattr(model, "get_embedding_dimension", None)
+        actual_dim = (
+            get_dimension()
+            if callable(get_dimension)
+            else model.get_sentence_embedding_dimension()
+        )
+        if actual_dim != self.config.EMBEDDING_DIM:
+            logger.warning(
+                "模型实际维度 %s 与配置维度 %s 不匹配，使用实际维度",
+                actual_dim,
+                self.config.EMBEDDING_DIM,
+            )
+            self.config.EMBEDDING_DIM = actual_dim
+
+    def _load(self) -> None:
+        if self.requested_device.startswith("cuda:"):
+            try:
+                self._validate_cuda_device(self.requested_device)
+                model = self._load_on_device(self.requested_device)
+                self._set_loaded_model(model, self.requested_device)
+                logger.info("嵌入模型已加载到 %s", self.actual_device)
+                return
+            except Exception as exc:
+                self.fallback = True
+                self.fallback_reason = self._format_reason(exc)
+                logger.warning(
+                    "GPU 嵌入初始化失败，回退到 CPU: %s",
+                    self.fallback_reason,
+                )
+
+        try:
+            model = self._load_on_device("cpu")
+        except Exception as exc:
+            logger.error("CPU 嵌入模型初始化失败: %s", type(exc).__name__)
+            raise RuntimeError("CPU embedding model initialization failed") from None
+        self._set_loaded_model(model, "cpu")
+        logger.info("嵌入模型已加载到 %s", self.actual_device)
+
+    @property
+    def model(self):
+        return self._model
+
+    def encode(self, *args, **kwargs):
+        with self._encode_lock:
+            return self._model.encode(*args, **kwargs)
+
+    def get_sentence_embedding_dimension(self):
+        return self._model.get_sentence_embedding_dimension()
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "model_name": self.config.MODEL_NAME,
+            "requested_device": self.requested_device,
+            "actual_device": self.actual_device,
+            "fallback": self.fallback,
+            "fallback_reason": self.fallback_reason,
+            "model_load_count": self.model_load_count,
+        }
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._model, name)
 
 
 def _search_tokens(text: str) -> List[str]:
@@ -158,12 +321,17 @@ def _looks_like_high_entropy_secret(text: str, allow_sensitive_path: bool = Fals
 
 # 线程安全的向量数据库类
 class FaissVectorDB:
-    def __init__(self, config: Config, businesstype: str = None):
+    def __init__(
+        self,
+        config: Config,
+        businesstype: str = None,
+        embedding_model: Optional[SharedEmbeddingModel] = None,
+    ):
         self.config = config
         self.businesstype = businesstype or config.DEFAULT_BUSINESSTYPE
         self.businesstype = config._validate_businesstype(self.businesstype)
         self.lock = threading.RLock()  # 重入锁保证线程安全
-        self.embedding_model = None
+        self.embedding_model = embedding_model or SharedEmbeddingModel(config)
         self.index = None
         self.id_to_chunk: Dict[str, str] = {}
         self.chunk_to_id: Dict[str, str] = {}  # 反向索引用于精确删除
@@ -190,58 +358,24 @@ class FaissVectorDB:
         self._initialize()
     
     def _initialize(self):
-        """初始化模型和索引"""
+        """初始化业务数据存储和 CPU FAISS 索引。"""
         try:
             logger.info(f"环境: {self.config.ENVIRONMENT}")
             logger.info(f"业务类型: {self.businesstype}")
             logger.info(f"数据目录: {self.data_dir}")
             logger.info(f"索引文件: {self.index_file}")
             logger.info(f"元数据文件: {self.metadata_file}")
-            logger.info(f"是否使用GPU: {self.config.USE_GPU}")
+            logger.info(f"是否使用GPU: {getattr(self.config, 'USE_GPU', False)}")
             logger.info(f"模型名称: {self.config.MODEL_NAME}")
+            logger.info(
+                "嵌入模型设备: requested=%s, actual=%s",
+                self.embedding_model.requested_device,
+                self.embedding_model.actual_device,
+            )
 
             # 确保数据目录存在
             os.makedirs(self.data_dir, exist_ok=True)
             self.metadata_store = SQLiteMetadataStore(self.sqlite_metadata_file)
-
-            # 优先尝试使用本地缓存的模型
-            # 构造模型本地路径
-            model_cache_path = '/root/.cache/huggingface/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/snapshots'
-
-            try:
-                # 查找实际的快照目录
-                if os.path.exists(model_cache_path):
-                    snapshots = [d for d in os.listdir(model_cache_path) if os.path.isdir(os.path.join(model_cache_path, d))]
-                    if snapshots:
-                        actual_model_path = os.path.join(model_cache_path, snapshots[0])
-                        logger.info(f"找到本地模型路径: {actual_model_path}")
-                        self.embedding_model = SentenceTransformer(actual_model_path)
-                        logger.info("成功加载本地缓存的模型")
-                    else:
-                        raise Exception("未找到模型快照目录")
-                else:
-                    raise Exception(f"模型缓存路径不存在: {model_cache_path}")
-            except Exception as e:
-                logger.warning(f"本地模型加载失败 ({e})，尝试从网络下载...")
-                # 读取 Hugging Face token（如果存在）
-                token = None
-                token_path = os.path.expanduser("~/.huggingface/token")
-                if os.path.exists(token_path):
-                    with open(token_path, 'r') as f:
-                        token = f.read().strip()
-                    logger.info("使用 Hugging Face token 进行认证")
-
-                # 加载模型，如果有 token 则传递
-                if token:
-                    self.embedding_model = SentenceTransformer(self.config.MODEL_NAME, token=token)
-                else:
-                    self.embedding_model = SentenceTransformer(self.config.MODEL_NAME)
-
-            # 动态获取模型维度
-            actual_dim = self.embedding_model.get_sentence_embedding_dimension()
-            if actual_dim != self.config.EMBEDDING_DIM:
-                logger.warning(f"模型实际维度 {actual_dim} 与配置维度 {self.config.EMBEDDING_DIM} 不匹配，使用实际维度")
-                self.config.EMBEDDING_DIM = actual_dim
 
             self._create_or_load_index()
             logger.info(f"业务类型 {self.businesstype} 向量数据库初始化完成")
@@ -491,6 +625,26 @@ class FaissVectorDB:
     
     def _create_or_load_index(self):
         """创建或加载索引"""
+        if not os.path.exists(self.index_file):
+            active_ids = (
+                self.metadata_store.get_active_vector_ids()
+                if self.metadata_store
+                else []
+            )
+            if active_ids:
+                raise IndexMetadataConsistencyError(
+                    "FAISS 索引文件缺失，但 SQLite 仍有活动元数据；"
+                    "拒绝创建空索引以避免静默丢失"
+                )
+
+            logger.info("未找到现有索引，创建新索引: %s", self.index_file)
+            self.index = self._create_index()
+            self.id_to_chunk = {}
+            self.chunk_to_id = {}
+            if self.config.INDEX_TYPE == "IVFFlat":
+                self._initialize_ivf_index_if_needed()
+            return
+
         try:
             self.load()
         except FileNotFoundError as e:
@@ -1862,6 +2016,7 @@ class FaissVectorDB:
                 "embedding_dim": self.config.EMBEDDING_DIM,
                 "index_type": self.config.INDEX_TYPE,
                 "model_name": self.config.MODEL_NAME,
+                "embedding_device": self.embedding_model.get_status(),
                 "has_unsaved_changes": self.dirty,
                 "search_optimization_enabled": hasattr(self, 'advanced_search_index'),
                 "metadata_backend": "sqlite" if self.metadata_store else "json",
@@ -1980,7 +2135,10 @@ class FaissVectorDB:
                             logger.info(f"Config {attr}: {getattr(self.config, attr)}")
 
                     from search_optimization import AdvancedSearchIndex
-                    self.advanced_search_index = AdvancedSearchIndex(self.config)
+                    self.advanced_search_index = AdvancedSearchIndex(
+                        self.config,
+                        embedding_model=self.embedding_model,
+                    )
                     self.advanced_search_index.index = self.index
                     self.advanced_search_index.id_to_chunk = self.id_to_chunk
                     self.advanced_search_index.chunk_to_id = self.chunk_to_id
@@ -2081,9 +2239,15 @@ class FaissVectorDB:
 class VectorDBManager:
     """多实例数据库管理器，支持缓存和生命周期管理"""
 
-    def __init__(self, config: Config, max_instances: int = 10):
+    def __init__(
+        self,
+        config: Config,
+        max_instances: int = 10,
+        embedding_model: Optional[SharedEmbeddingModel] = None,
+    ):
         self.config = config
         self.max_instances = max_instances
+        self.embedding_model = embedding_model or SharedEmbeddingModel(config)
         self.instances: Dict[str, FaissVectorDB] = {}
         self.access_times: Dict[str, float] = {}
         self.lock = threading.RLock()
@@ -2109,7 +2273,11 @@ class VectorDBManager:
 
             # 创建新实例
             logger.info(f"为业务类型 '{businesstype}' 创建新数据库实例")
-            instance = FaissVectorDB(self.config, businesstype)
+            instance = FaissVectorDB(
+                self.config,
+                businesstype,
+                embedding_model=self.embedding_model,
+            )
             self.instances[businesstype] = instance
             return instance
 
@@ -2149,6 +2317,7 @@ class VectorDBManager:
             return {
                 "total_instances": len(self.instances),
                 "max_instances": self.max_instances,
+                "embedding_device": self.embedding_model.get_status(),
                 "active_business_types": list(self.instances.keys()),
                 "instances_with_unsaved_changes": sum(
                     1 for inst in self.instances.values() if inst.dirty
@@ -3378,8 +3547,22 @@ async def get_stats(businesstype: Optional[str] = None):
 async def health_check():
     """健康检查端点"""
     manager_stats = vector_db_manager.get_stats() if vector_db_manager else {}
+    embedding_device = manager_stats.get(
+        "embedding_device",
+        {
+            "model_name": config.MODEL_NAME,
+            "requested_device": (
+                f"cuda:{config.GPU_ID}" if config.USE_GPU else "cpu"
+            ),
+            "actual_device": None,
+            "fallback": False,
+            "fallback_reason": None,
+            "model_load_count": 0,
+        },
+    )
     return {
         "status": "healthy" if vector_db_manager else "initializing",
+        "embedding_device": embedding_device,
         "mcp_enabled": True,
         "mcp_protocol": "JSON-RPC 2.0",
         "mcp_protocol_version": "2024-11-05",

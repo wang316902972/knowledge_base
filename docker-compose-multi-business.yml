@@ -2,6 +2,7 @@
 services:
   # 默认业务实例
   faiss-default:
+    container_name: knowledge_base
     build: .
     expose:
       - "8001"
@@ -19,9 +20,20 @@ services:
       - API_HOST=0.0.0.0
       - API_PORT=8001
       - AUTO_SAVE=true
+      - USE_GPU=true
+      - GPU_ID=0
+      - NVIDIA_VISIBLE_DEVICES=0
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       # Hugging Face mirror for China
       - HF_ENDPOINT=https://hf-mirror.com
     restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
     networks:
       - faiss-network
       - mcp_network

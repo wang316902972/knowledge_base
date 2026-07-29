@@ -276,6 +276,9 @@ class Config:
         if self.BATCH_SIZE <= 0:
             errors.append("BATCH_SIZE must be positive")
 
+        if self.GPU_ID < 0:
+            errors.append("GPU_ID must be greater than or equal to 0")
+
         # 验证混合检索权重
         total_weight = self.VECTOR_SEARCH_WEIGHT + self.BM25_SEARCH_WEIGHT + self.EXACT_MATCH_WEIGHT
         if abs(total_weight - 1.0) > 0.01:  # 允许小的浮点误差

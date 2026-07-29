@@ -20,6 +20,8 @@ def mock_config():
     config.MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
     config.AUTO_SAVE = False
     config.ENVIRONMENT = "test"
+    config.USE_GPU = False
+    config.GPU_ID = 0
 
     def validate_businesstype(bt):
         return bt.lower() if bt else "test"
@@ -43,6 +45,9 @@ def mock_db(mock_config, tmp_path):
         # Mock 模型
         mock_embedding_model = MagicMock()
         mock_model.return_value = mock_embedding_model
+        mock_embedding_model.device = "cpu"
+        mock_embedding_model.get_embedding_dimension.return_value = 384
+        mock_embedding_model.get_sentence_embedding_dimension.return_value = 384
         mock_embedding_model.encode.return_value = np.random.rand(2, 384).astype(np.float32)
 
         # Mock FAISS 索引
