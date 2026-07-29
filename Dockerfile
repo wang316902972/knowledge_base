@@ -4,13 +4,15 @@ FROM python:3.11-slim
 # 设置工作目录
 WORKDIR /app
 
+ARG RUNTIME_VARIANT=cpu
 ARG http_proxy
 ARG https_proxy
 
 # 设置环境变量
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    ENVIRONMENT=production
+    ENVIRONMENT=production \
+    KNOWLEDGE_BASE_RUNTIME=${RUNTIME_VARIANT}
 
 # 安装系统依赖
 RUN apt-get update && apt-get install -y \
@@ -19,17 +21,16 @@ RUN apt-get update && apt-get install -y \
     wget \
     && rm -rf /var/lib/apt/lists/*
 
-# 复制requirements文件
-COPY requirements.txt .
+# 先复制依赖清单，源码变化不会使依赖层失效
+COPY requirements/ /tmp/requirements/
 
-# 安装Python依赖
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+# 安装 CPU 或 GPU 运行时依赖
+RUN case "$RUNTIME_VARIANT" in cpu|gpu) ;; *) echo "Unsupported RUNTIME_VARIANT: $RUNTIME_VARIANT" >&2; exit 1 ;; esac && \
+    pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r "/tmp/requirements/${RUNTIME_VARIANT}.txt"
 
-# 注意：应用代码通过docker-compose卷挂载，不在这里复制
-# 只复制启动脚本（确保它们存在）
-COPY entrypoint.sh .
-COPY healthcheck.sh .
+# 应用源码固化进镜像，运行时只挂载数据、日志和模型缓存
+COPY . .
 
 # 创建数据目录和日志目录
 RUN mkdir -p /app/data /app/logs

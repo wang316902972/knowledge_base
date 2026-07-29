@@ -1,0 +1,5 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+-r common.txt
+
+torch==2.9.1+cpu
+faiss-cpu==1.14.2

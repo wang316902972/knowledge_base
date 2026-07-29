@@ -1,0 +1,18 @@
+services:
+  faiss-default:
+    image: ${KNOWLEDGE_BASE_GPU_IMAGE:-knowledge_base:local-cu128}
+    build:
+      args:
+        RUNTIME_VARIANT: gpu
+    environment:
+      USE_GPU: "true"
+      GPU_ID: "0"
+      NVIDIA_VISIBLE_DEVICES: "0"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]

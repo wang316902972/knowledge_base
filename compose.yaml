@@ -1,0 +1,37 @@
+services:
+  faiss-default:
+    container_name: ${KNOWLEDGE_BASE_CONTAINER_NAME:-knowledge_base}
+    image: ${KNOWLEDGE_BASE_CPU_IMAGE:-knowledge_base:local-cpu}
+    build:
+      context: .
+      network: host
+      args:
+        RUNTIME_VARIANT: cpu
+    expose:
+      - "8001"
+    volumes:
+      - ${KNOWLEDGE_BASE_DATA_DIR:-./data}:/app/data
+      - ${KNOWLEDGE_BASE_LOG_DIR:-./logs}:/app/logs
+      - ${KNOWLEDGE_BASE_HF_CACHE_DIR:-/home/nd/.cache/huggingface}:/root/.cache/huggingface:rw
+    environment:
+      ENVIRONMENT: production
+      BUINESSTYPE: default
+      SERVICE_NAME: faiss-vector-db-default
+      MAX_DB_INSTANCES: "10"
+      API_HOST: 0.0.0.0
+      API_PORT: "8001"
+      AUTO_SAVE: "true"
+      USE_GPU: "false"
+      GPU_ID: "0"
+      HF_ENDPOINT: https://hf-mirror.com
+    restart: unless-stopped
+    networks:
+      - faiss-network
+      - mcp_network
+
+networks:
+  faiss-network:
+    driver: bridge
+  mcp_network:
+    external: true
+    name: mcp_network
