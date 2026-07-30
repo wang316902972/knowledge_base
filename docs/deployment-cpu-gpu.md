@@ -2,6 +2,8 @@
 
 CPU 和 GPU 版本必须来自同一个 Git 提交。业务代码、FAISS 索引格式和 SQLite 格式保持一致，运行时差异只放在依赖清单和 Compose 覆盖文件中。
 
+持久化数据统一放在宿主机和容器内的 `/data/knowledge_base`，不再写入源码目录。需要使用其他位置时，通过 `KNOWLEDGE_BASE_DATA_DIR` 覆盖宿主目录；容器内路径保持 `/data/knowledge_base`。
+
 ## 文件职责
 
 - `compose.yaml`：公共服务、数据卷、日志、模型缓存和网络配置，默认使用 CPU。
@@ -54,17 +56,19 @@ docker compose -p knowledge_base -f compose.yaml -f compose.gpu.yaml up -d
 
 ```bash
 KNOWLEDGE_BASE_CONTAINER_NAME=knowledge_base_cpu \
-KNOWLEDGE_BASE_DATA_DIR=./data-cpu \
+KNOWLEDGE_BASE_DATA_DIR=/data/knowledge_base-cpu \
 KNOWLEDGE_BASE_LOG_DIR=./logs-cpu \
 docker compose -p knowledge_base_cpu -f compose.yaml -f compose.cpu.yaml up -d
 
 KNOWLEDGE_BASE_CONTAINER_NAME=knowledge_base_gpu \
-KNOWLEDGE_BASE_DATA_DIR=./data-gpu \
+KNOWLEDGE_BASE_DATA_DIR=/data/knowledge_base-gpu \
 KNOWLEDGE_BASE_LOG_DIR=./logs-gpu \
 docker compose -p knowledge_base_gpu -f compose.yaml -f compose.gpu.yaml up -d
 ```
 
 不要让两个容器同时读写同一个 FAISS/SQLite 数据目录。迁移或切换版本时，应先停止写入端并从静止数据创建快照。
+
+从旧版源码目录迁移时，先停止容器，再把完整 `data/` 内容（包括 SQLite 的 `-wal`、`-shm` 和访问控制文件）复制到 `/data/knowledge_base`，校验文件清单和哈希后再用新 Compose 启动。确认新容器健康且索引一致后，将旧目录移入备份位置，不要保留两个可写副本。
 
 模型缓存默认挂载 `/home/nd/.cache/huggingface`。其他服务器通过 `KNOWLEDGE_BASE_HF_CACHE_DIR` 指定宿主目录；不要使用通用的 `HF_CACHE_DIR`，避免宿主环境变量意外改变 Compose 挂载路径。
 

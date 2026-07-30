@@ -33,14 +33,14 @@ RUN case "$RUNTIME_VARIANT" in cpu|gpu) ;; *) echo "Unsupported RUNTIME_VARIANT:
 COPY . .
 
 # 创建数据目录和日志目录
-RUN mkdir -p /app/data /app/logs
+RUN mkdir -p /data/knowledge_base /app/logs
 
 # 设置脚本文件权限
 RUN chmod +x entrypoint.sh healthcheck.sh
 
 # 设置默认环境变量
 ENV BUSINESS_ID=default
-ENV FAISS_DATA_DIR=/app/data
+ENV FAISS_DATA_DIR=/data/knowledge_base
 ENV API_PORT=8001
 
 # 暴露端口 - 所有容器内部都运行在8001，外部映射由docker-compose处理

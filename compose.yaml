@@ -10,7 +10,7 @@ services:
     expose:
       - "8001"
     volumes:
-      - ${KNOWLEDGE_BASE_DATA_DIR:-./data}:/app/data
+      - ${KNOWLEDGE_BASE_DATA_DIR:-/data/knowledge_base}:/data/knowledge_base
       - ${KNOWLEDGE_BASE_LOG_DIR:-./logs}:/app/logs
       - ${KNOWLEDGE_BASE_HF_CACHE_DIR:-/home/nd/.cache/huggingface}:/root/.cache/huggingface:rw
     environment:
@@ -20,6 +20,7 @@ services:
       MAX_DB_INSTANCES: "10"
       API_HOST: 0.0.0.0
       API_PORT: "8001"
+      FAISS_DATA_DIR: /data/knowledge_base
       AUTO_SAVE: "true"
       USE_GPU: "false"
       GPU_ID: "0"

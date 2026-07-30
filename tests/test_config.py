@@ -154,6 +154,11 @@ class TestConfigEnvironments:
 class TestConfigDefaults:
     """测试配置默认值"""
 
+    def test_default_data_dir(self):
+        """默认把持久化数据放在源码目录之外"""
+        assert Config.DEFAULT_DATA_DIR == "/data/knowledge_base"
+        assert Config.DATA_DIR == os.getenv("FAISS_DATA_DIR", Config.DEFAULT_DATA_DIR)
+
     def test_default_values(self):
         """测试配置默认值"""
         config = Config()

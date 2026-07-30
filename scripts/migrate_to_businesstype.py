@@ -3,12 +3,12 @@
 迁移脚本: 将扁平的数据结构转换为业务类型子目录结构
 
 旧结构:
-data/
+/data/knowledge_base/
 ├── default_knowledge_base.index
 └── default_knowledge_base.json
 
 新结构:
-data/
+/data/knowledge_base/
 ├── default/
 │   ├── default_knowledge_base.index
 │   └── default_knowledge_base.json
@@ -152,7 +152,7 @@ def verify_migration(data_dir: str):
 def main():
     """主函数"""
     # 解析命令行参数
-    data_dir = "./data"
+    data_dir = os.getenv("FAISS_DATA_DIR", "/data/knowledge_base")
     dry_run = False
 
     if len(sys.argv) > 1:
@@ -190,9 +190,9 @@ def main():
             verify_migration(data_dir)
 
             print("\n📝 后续步骤:")
-            print("1. 验证新的目录结构: ls -R data/")
+            print(f"1. 验证新的目录结构: ls -R {data_dir}")
             print("2. 测试应用: docker-compose up")
-            print("3. 确认无误后删除备份: rm -rf data.backup.*")
+            print("3. 确认无误后按备份保留策略处理旧数据")
         sys.exit(0)
     else:
         print("\n❌ 迁移失败，请检查上述错误信息")

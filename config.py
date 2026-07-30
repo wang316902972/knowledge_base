@@ -34,7 +34,8 @@ class Config:
 
     # ==================== 文件路径配置 ====================
     SCRIPT_DIR: str = str(Path(__file__).parent)
-    DATA_DIR: str = os.getenv("FAISS_DATA_DIR", os.path.join(SCRIPT_DIR, "data"))
+    DEFAULT_DATA_DIR: str = "/data/knowledge_base"
+    DATA_DIR: str = os.getenv("FAISS_DATA_DIR", DEFAULT_DATA_DIR)
 
     # ==================== 模型配置 ====================
     MODEL_NAME: str = os.getenv("EMBEDDING_MODEL", "paraphrase-multilingual-MiniLM-L12-v2")
