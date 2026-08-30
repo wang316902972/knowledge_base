@@ -78,7 +78,7 @@ SQL_TEMPLATE_SLOT_PATTERN = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
 SQL_TEMPLATE_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 SQL_TEMPLATE_SLOT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SQL_TEMPLATE_STATUSES = {"pending_review", "active", "disabled", "stale"}
-SQL_TEMPLATE_SLOT_TYPES = {"string", "uint64", "date", "enum", "integer"}
+SQL_TEMPLATE_SLOT_TYPES = {"string", "uint64", "date", "month", "enum", "integer"}
 SQL_TEMPLATE_SLOT_SELECTOR_MODES = {"single", "occurrence", "anchored"}
 KNOWLEDGE_RECORD_BLOCK_PATTERN = re.compile(
     r"^\[(?P<record_type>[A-Z][A-Z0-9_]*_RECORD)\][ \t]*\r?\n"
@@ -1394,7 +1394,11 @@ class FaissVectorDB:
             "schema_fingerprint",
             "template_version",
         )
-        missing = [field for field in required_fields if not record.get(field)]
+        missing = [
+            field
+            for field in required_fields
+            if field not in record or (field != "slots" and not record.get(field))
+        ]
         if missing:
             raise ValueError(
                 "Missing SQL template fields: " + ", ".join(sorted(missing))
@@ -1428,8 +1432,8 @@ class FaissVectorDB:
         normalized["source"] = str(normalized.get("source", "manual")).strip()
 
         slots = normalized["slots"]
-        if not isinstance(slots, list) or not slots:
-            raise ValueError("slots must be a non-empty array")
+        if not isinstance(slots, list):
+            raise ValueError("slots must be an array")
 
         normalized_slots = []
         slot_names = set()
@@ -1636,38 +1640,52 @@ class FaissVectorDB:
 
             query = str(query or "").strip()
             if query and len(matches) < limit and self.index.ntotal > 0:
-                candidates = self.search(
-                    query,
-                    max(limit * 3, limit),
-                    use_optimization=False,
-                    use_enhanced=True,
-                )
-                by_vector = self.metadata_store.get_sql_templates_by_vector_ids(
-                    [candidate.get("faiss_id", -1) for candidate in candidates],
+                active_records = self.metadata_store.find_sql_templates(
                     dataset_id,
                     statuses=("active",),
+                    limit=limit,
                 )
-                for candidate in candidates:
-                    vector_id = int(candidate.get("faiss_id", -1))
-                    record = by_vector.get(vector_id)
-                    if record is None or record["external_id"] in matches:
-                        continue
-                    relevance = float(candidate.get("relevance_score", 0.0))
-                    lexical = float(candidate.get("lexical_score", 0.0))
-                    rerank_score = (0.7 * relevance) + (0.3 * lexical)
-                    matches[record["external_id"]] = {
-                        **record,
-                        "match_type": "template_semantic",
-                        "similarity_score": float(
-                            candidate.get("similarity_score", 0.0)
-                        ),
-                        "relevance_score": relevance,
-                        "lexical_score": lexical,
-                        "rerank_score": rerank_score,
-                        "strategies_used": list(
-                            candidate.get("strategies_used", ["vector"])
-                        ),
-                    }
+                target_count = min(limit, len(active_records))
+                index_size = int(self.index.ntotal)
+                candidate_k = min(max(limit * 3, limit), index_size)
+
+                while len(matches) < target_count and candidate_k > 0:
+                    candidates = self.search(
+                        query,
+                        candidate_k,
+                        use_optimization=False,
+                        use_enhanced=True,
+                    )
+                    by_vector = self.metadata_store.get_sql_templates_by_vector_ids(
+                        [candidate.get("faiss_id", -1) for candidate in candidates],
+                        dataset_id,
+                        statuses=("active",),
+                    )
+                    for candidate in candidates:
+                        vector_id = int(candidate.get("faiss_id", -1))
+                        record = by_vector.get(vector_id)
+                        if record is None or record["external_id"] in matches:
+                            continue
+                        relevance = float(candidate.get("relevance_score", 0.0))
+                        lexical = float(candidate.get("lexical_score", 0.0))
+                        rerank_score = (0.7 * relevance) + (0.3 * lexical)
+                        matches[record["external_id"]] = {
+                            **record,
+                            "match_type": "template_semantic",
+                            "similarity_score": float(
+                                candidate.get("similarity_score", 0.0)
+                            ),
+                            "relevance_score": relevance,
+                            "lexical_score": lexical,
+                            "rerank_score": rerank_score,
+                            "strategies_used": list(
+                                candidate.get("strategies_used", ["vector"])
+                            ),
+                        }
+
+                    if len(matches) >= target_count or candidate_k >= index_size:
+                        break
+                    candidate_k = min(index_size, candidate_k * 2)
 
             ordered = sorted(
                 matches.values(),

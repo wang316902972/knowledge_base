@@ -75,6 +75,49 @@ def test_upsert_sql_template_indexes_only_search_text(template_db):
     template_db.index.add_with_ids.assert_called_once()
 
 
+def test_upsert_sql_template_accepts_slotless_functional_template(template_db):
+    record = booth_template(
+        external_id="orders:order_count:v1",
+        dataset_id="orders",
+        template_id="order_count_v1",
+        intent_key="order_count",
+        canonical_template="统计订单总数",
+        search_text="统计订单总数",
+        slots=[],
+        sql_template=(
+            "SELECT COUNT(*) FROM orders "
+            "WHERE stat_date IS NOT NULL LIMIT 1000"
+        ),
+    )
+
+    stored = template_db.upsert_sql_template(record)["template"]
+
+    assert stored["slots"] == []
+    assert stored["status"] == "active"
+    matches = template_db.search_sql_templates(
+        "orders",
+        "统计订单总数",
+        intent_key="order_count",
+        canonical_template="统计订单总数",
+    )
+    assert [match["external_id"] for match in matches] == [record["external_id"]]
+
+
+def test_template_validation_accepts_month_slot(template_db):
+    result = template_db.upsert_sql_template(
+        booth_template(
+            slots=[required_slot("month", "month", "month")],
+            canonical_template="查询 {month} 的订单总额",
+            sql_template=(
+                "SELECT SUM(amount) FROM orders WHERE stat_date >= :month "
+                "AND stat_date < DATE_ADD(:month, INTERVAL 1 MONTH)"
+            ),
+        )
+    )
+
+    assert result["template"]["slots"][0]["value_type"] == "month"
+
+
 def test_upsert_sql_template_replaces_changed_search_vector(template_db):
     first = template_db.upsert_sql_template(booth_template())["template"]
     template_db.index.add_with_ids.reset_mock()
@@ -121,6 +164,44 @@ def test_search_sql_templates_combines_exact_and_semantic(template_db):
     assert len(semantic) == 1
     assert semantic[0]["match_type"] == "template_semantic"
     assert semantic[0]["rerank_score"] == pytest.approx(0.74)
+
+
+def test_search_sql_templates_expands_past_filtered_global_candidates(template_db):
+    stored = template_db.upsert_sql_template(booth_template())["template"]
+    template_db.index.ntotal = 150
+
+    def search_after_global_ranking(_query, top_k, **_kwargs):
+        if top_k < 150:
+            return [
+                {
+                    "faiss_id": 10_000 + index,
+                    "similarity_score": 0.95,
+                    "relevance_score": 0.9,
+                    "lexical_score": 0.8,
+                    "strategies_used": ["vector", "bm25"],
+                }
+                for index in range(top_k)
+            ]
+        return [
+            {
+                "faiss_id": stored["vector_id"],
+                "similarity_score": 0.85,
+                "relevance_score": 0.8,
+                "lexical_score": 0.7,
+                "strategies_used": ["vector", "bm25"],
+            }
+        ]
+
+    template_db.search = MagicMock(side_effect=search_after_global_ranking)
+
+    matches = template_db.search_sql_templates(
+        "risk",
+        "查询角色摆摊交易",
+        top_k=10,
+    )
+
+    assert [match["external_id"] for match in matches] == [stored["external_id"]]
+    assert template_db.search.call_args_list[-1].args[1] == 150
 
 
 def test_template_status_removes_and_restores_search_vector(template_db):
